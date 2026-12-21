@@ -29,6 +29,9 @@ program
   .option('--logs <paths>',        'Comma-separated log file paths to stream')
   .option('--app-path <path>',     'Path to the deployed application folder (to track version)')
   .option('--pin-cert <sha256>',   'Pin server SHA-256 certificate fingerprint for zero-trust MITM defense')
+  .option('--allow-shell',         'Explicitly allow remote PTY shell access on this server (default: false)')
+  .option('--allow-containers',    'Explicitly allow remote container/pod execution (default: false)')
+  .option('--allow-k3s',           'Explicitly allow privileged k3s cluster operations (default: false)')
   .option('-f, --force',           'Force overwrite existing registration')
   .option('-d, --daemon',          'Start background auto-restart daemon immediately after init')
   .action(async (opts) => {
@@ -65,6 +68,9 @@ program
       roomId:          opts.room,
       appPath:         opts.appPath || existing.appPath || null,
       certFingerprint: opts.pinCert || existing.certFingerprint || null,
+      allowShell:      opts.allowShell ? true : Boolean(existing.allowShell),
+      allowContainers: opts.allowContainers ? true : Boolean(existing.allowContainers),
+      allowK3s:        opts.allowK3s ? true : Boolean(existing.allowK3s),
       alerts:          existing.alerts || [
         { id: 'cpu-high',  metric: 'cpu.usage',      op: 'gt', value: 85, for: 60, severity: 'warning'  },
         { id: 'cpu-crit',  metric: 'cpu.usage',      op: 'gt', value: 95, for: 30, severity: 'critical' },
@@ -177,14 +183,23 @@ program
     // Dynamic auto-sync: If local store doesn't have token yet, check server for live approval
     if (!cfg.agentToken && cfg.serverUrl && cfg.agentId) {
       try {
-        const url = `${cfg.serverUrl}/devops/api/agent/status/${cfg.agentId}`;
+        const enrollment = require('../lib/enrollment');
+        const pubKey = enrollment.getPublicKey();
+        const url = `${cfg.serverUrl}/devops/api/agent/status/${encodeURIComponent(cfg.agentId)}?publicKey=${encodeURIComponent(pubKey)}`;
         const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
         if (res.ok) {
           const data = await res.json();
-          if (data && data.success && data.status === 'approved' && data.token) {
-            store.set('agentToken', data.token);
-            if (data.role) store.set('role', data.role);
-            cfg = store.read();
+          if (data && data.success && data.status === 'approved' && (data.sealedToken || data.token)) {
+            const resolved = enrollment.resolveApprovedToken({
+              agentId: cfg.agentId,
+              sealedToken: data.sealedToken,
+              token: data.token,
+            });
+            if (resolved.token) {
+              store.set('agentToken', resolved.token);
+              if (data.role) store.set('role', data.role);
+              cfg = store.read();
+            }
           }
         }
       } catch (e) {}
@@ -289,6 +304,94 @@ daemonCmd
     new DaemonManager().installService();
   });
 
+// ── cap (Local Capability Caps: Local Consent > Remote Control) ───────────────
+const capCmd = program
+  .command('cap')
+  .description('View or toggle local security capability caps (override remote roles)');
+
+capCmd
+  .command('list', { isDefault: true })
+  .description('Show current local capability caps')
+  .action(() => {
+    const capabilities = require('../lib/capabilities');
+    const caps = capabilities.readCaps();
+    console.log(chalk.cyan('\n  thinknagent Local Capability Caps'));
+    console.log(chalk.gray('  ─────────────────────────────────────────────'));
+    console.log(`  shell       : ${caps.shell ? chalk.green('ENABLED') : chalk.gray('DISABLED (default)')}`);
+    console.log(`  containers  : ${caps.containers ? chalk.green('ENABLED') : chalk.gray('DISABLED (default)')}`);
+    console.log(`  k3s         : ${caps.k3s ? chalk.green('ENABLED') : chalk.gray('DISABLED (default)')}`);
+    console.log(`  registries  : ${caps.allowedRegistries.length ? chalk.white(caps.allowedRegistries.join(', ')) : chalk.gray('unrestricted')}`);
+    console.log(chalk.gray('  ─────────────────────────────────────────────\n'));
+  });
+
+capCmd
+  .command('enable <capability>')
+  .description('Enable a local capability (shell | containers | k3s)')
+  .action((cap) => {
+    const capabilities = require('../lib/capabilities');
+    const audit = require('../lib/audit');
+    try {
+      capabilities.setEnabled(cap, true);
+      audit.log('cap:enable', 'ok', { capability: cap });
+      console.log(chalk.green(`\n  ✔ Enabled local capability: ${cap}\n`));
+    } catch (err) {
+      console.error(chalk.red(`\n  Error: ${err.message}\n`));
+      process.exit(1);
+    }
+  });
+
+capCmd
+  .command('disable <capability>')
+  .description('Disable a local capability (shell | containers | k3s)')
+  .action((cap) => {
+    const capabilities = require('../lib/capabilities');
+    const audit = require('../lib/audit');
+    try {
+      capabilities.setEnabled(cap, false);
+      audit.log('cap:disable', 'ok', { capability: cap });
+      console.log(chalk.yellow(`\n  ✔ Disabled local capability: ${cap}\n`));
+    } catch (err) {
+      console.error(chalk.red(`\n  Error: ${err.message}\n`));
+      process.exit(1);
+    }
+  });
+
+// ── audit (Tamper-Evident Local Audit Log) ────────────────────────────────────
+program
+  .command('audit')
+  .description('Inspect or verify the tamper-evident local audit log')
+  .option('-n, --lines <count>', 'Number of recent entries to display', '30')
+  .option('--verify', 'Verify SHA-256 hash chain integrity')
+  .action((opts) => {
+    const audit = require('../lib/audit');
+    if (opts.verify) {
+      const res = audit.verify();
+      if (res.ok) {
+        console.log(chalk.green(`\n  ✔ Audit log integrity verified (${res.count} entries)\n`));
+      } else {
+        console.error(chalk.red(`\n  ✖ Audit log TAMPERED at entry #${res.failedAt}: ${res.reason}\n`));
+        process.exit(1);
+      }
+      return;
+    }
+    const entries = audit.readEntries(parseInt(opts.lines, 10) || 30);
+    if (!entries.length) {
+      console.log(chalk.gray('\n  No audit entries recorded yet.\n'));
+      return;
+    }
+    console.log(chalk.cyan(`\n  thinknagent audit log (last ${entries.length} entries)`));
+    console.log(chalk.gray('  ────────────────────────────────────────────────────────'));
+    for (const e of entries) {
+      if (e.corrupt) {
+        console.log(chalk.red(`  [CORRUPT] ${e.raw}`));
+        continue;
+      }
+      const badge = e.outcome === 'denied' ? chalk.red('DENIED') : (e.outcome === 'error' ? chalk.yellow('ERROR ') : chalk.green('OK    '));
+      console.log(`  ${chalk.gray(e.ts)}  ${badge}  ${chalk.white(e.event)}  ${chalk.gray(JSON.stringify(e.details || {}))}`);
+    }
+    console.log(chalk.gray('  ────────────────────────────────────────────────────────\n'));
+  });
+
 // ── mcp (Model Context Protocol Stdio Server for LLMs & PMs) ──────────────────
 program
   .command('mcp')
@@ -298,7 +401,10 @@ program
   .option('--server <url>',    'ThinkNCollab API Server URL')
   .action((opts) => {
     if (opts.board)  process.env.THINKNCOLLAB_BOARD_ID = opts.board;
-    if (opts.token)  process.env.THINKNCOLLAB_TOKEN    = opts.token;
+    if (opts.token) {
+      process.stderr.write('[thinknagent:security] Warning: passing --token on the CLI exposes it in process lists; prefer THINKNCOLLAB_TOKEN env var.\n');
+      process.env.THINKNCOLLAB_TOKEN = opts.token;
+    }
     if (opts.server) process.env.THINKNCOLLAB_API_URL  = opts.server;
     require('./thinkncollab-mcp');
   });

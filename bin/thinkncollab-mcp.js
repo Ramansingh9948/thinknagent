@@ -14,6 +14,22 @@ const API_TOKEN = process.env.THINKNCOLLAB_TOKEN || '';
 const BOARD_ID = process.env.THINKNCOLLAB_BOARD_ID || '';
 const ROOM_ID = process.env.THINKNCOLLAB_ROOM_ID || '';
 
+try {
+  const u = new URL(API_BASE_URL);
+  const isLocal = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1';
+  if (!isLocal && u.protocol === 'http:') {
+    process.stderr.write('[MCP:security] WARNING: Using plaintext HTTP for remote THINKNCOLLAB_API_URL. Use HTTPS to protect API_TOKEN.\n');
+  }
+} catch (_) {}
+
+function safeSegment(value, label) {
+  const s = String(value || '');
+  if (!s || s.includes('/') || s.includes('\\') || s.includes('..') || s.includes('\0')) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return encodeURIComponent(s);
+}
+
 // ── HTTP API Request Helper ───────────────────────────────────────────────────
 function apiRequest(method, endpoint, data = null) {
   return new Promise((resolve, reject) => {
@@ -50,6 +66,7 @@ function apiRequest(method, endpoint, data = null) {
         port: parsedUrl.port || (isHttps ? 443 : 80),
         path: parsedUrl.pathname + parsedUrl.search,
         method: method.toUpperCase(),
+        timeout: 30000,
         headers
       };
 
@@ -66,6 +83,10 @@ function apiRequest(method, endpoint, data = null) {
             resolve({ raw: body, statusCode: res.statusCode });
           }
         });
+      });
+
+      req.on('timeout', () => {
+        req.destroy(new Error('API request timed out'));
       });
 
       req.on('error', (err) => {
@@ -247,42 +268,42 @@ async function handleToolCall(name, args = {}) {
   switch (name) {
     case 'thinkncollab_get_board_state': {
       if (!bId) throw new Error('boardId is required (or set THINKNCOLLAB_BOARD_ID environment variable)');
-      return await apiRequest('GET', `/boards/${bId}/api/state`);
+      return await apiRequest('GET', `/boards/${safeSegment(bId, 'boardId')}/api/state`);
     }
 
     case 'thinkncollab_plan_and_create_tasks': {
       if (!bId) throw new Error('boardId is required (or set THINKNCOLLAB_BOARD_ID environment variable)');
-      return await apiRequest('POST', `/boards/${bId}/api/plan`, { tasks: args.tasks });
+      return await apiRequest('POST', `/boards/${safeSegment(bId, 'boardId')}/api/plan`, { tasks: args.tasks });
     }
 
     case 'thinkncollab_create_task': {
       if (!bId) throw new Error('boardId is required (or set THINKNCOLLAB_BOARD_ID environment variable)');
-      return await apiRequest('POST', `/boards/${bId}/api/tasks/create`, args);
+      return await apiRequest('POST', `/boards/${safeSegment(bId, 'boardId')}/api/tasks/create`, args);
     }
 
     case 'thinkncollab_auto_assign_tasks': {
       if (!bId) throw new Error('boardId is required (or set THINKNCOLLAB_BOARD_ID environment variable)');
-      return await apiRequest('POST', `/boards/${bId}/api/auto-assign-all`);
+      return await apiRequest('POST', `/boards/${safeSegment(bId, 'boardId')}/api/auto-assign-all`);
     }
 
     case 'thinkncollab_get_task_spec': {
-      return await apiRequest('GET', `/tasks/${args.taskId}/api/spec`);
+      return await apiRequest('GET', `/tasks/${safeSegment(args.taskId, 'taskId')}/api/spec`);
     }
 
     case 'thinkncollab_update_task_spec': {
-      return await apiRequest('PUT', `/tasks/${args.taskId}/api/spec`, args);
+      return await apiRequest('PUT', `/tasks/${safeSegment(args.taskId, 'taskId')}/api/spec`, args);
     }
 
     case 'thinkncollab_start_task': {
-      return await apiRequest('POST', `/tasks/${args.taskId}/api/start`);
+      return await apiRequest('POST', `/tasks/${safeSegment(args.taskId, 'taskId')}/api/start`);
     }
 
     case 'thinkncollab_add_comment': {
-      return await apiRequest('POST', `/tasks/${args.taskId}/api/comment`, { content: args.content });
+      return await apiRequest('POST', `/tasks/${safeSegment(args.taskId, 'taskId')}/api/comment`, { content: args.content });
     }
 
     case 'thinkncollab_complete_task': {
-      return await apiRequest('POST', `/tasks/${args.taskId}/api/complete`, { comment: args.comment });
+      return await apiRequest('POST', `/tasks/${safeSegment(args.taskId, 'taskId')}/api/complete`, { comment: args.comment });
     }
 
     default:
